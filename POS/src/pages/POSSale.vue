@@ -387,12 +387,26 @@
 			@batch-serial-selected="handleBatchSerialSelected"
 		/>
 
-		<!-- Insurance Serial Number Dialog -->
+		<!-- Insurance Supplier and Serial Number Dialogs -->
+		<InsuranceSupplierDialog
+			v-model="showInsuranceSupplierDialog"
+			:item="cartStore.pendingItem"
+			:company="shiftStore.profileCompany"
+			@supplier-selected="handleInsuranceSupplierSelected"
+		/>
+
 		<InsuranceSerialDialog
 			v-model="uiStore.showInsuranceSerialDialog"
 			:item="cartStore.pendingItem"
 			:quantity="cartStore.pendingItemQty"
 			@insurance-serial-entered="handleInsuranceSerialEntered"
+		/>
+
+		<PreOrderDialog
+			v-model="showPreOrderDialog"
+			:item="cartStore.pendingItem"
+			:quantity="cartStore.pendingItemQty"
+			@preorder-id-entered="handlePreOrderIdEntered"
 		/>
 
 		<!-- Generic Item Selection Dialog -->
@@ -706,6 +720,8 @@ import ManagementSlider from "@/components/pos/ManagementSlider.vue"
 import POSHeader from "@/components/pos/POSHeader.vue"
 import BatchSerialDialog from "@/components/sale/BatchSerialDialog.vue"
 import InsuranceSerialDialog from "@/components/sale/InsuranceSerialDialog.vue"
+import InsuranceSupplierDialog from "@/components/sale/InsuranceSupplierDialog.vue"
+import PreOrderDialog from "@/components/sale/PreOrderDialog.vue"
 import CouponDialog from "@/components/sale/CouponDialog.vue"
 import CreateCustomerDialog from "@/components/sale/CreateCustomerDialog.vue"
 import CustomerDialog from "@/components/sale/CustomerDialog.vue"
@@ -781,6 +797,9 @@ const { isRTL } = useLocale()
 // Component refs
 const itemsSelectorRef = ref(null)
 const offersDialogRef = ref(null)
+const showInsuranceSupplierDialog = ref(false)
+const selectedInsuranceSupplier = ref(null)
+const showPreOrderDialog = ref(false)
 const containerRef = ref(null)
 const dividerRef = ref(null)
 const pendingPaymentAfterCustomer = ref(false)
@@ -1413,7 +1432,14 @@ async function handleItemSelected(item, autoAdd = false) {
 		}
 	}
 
-	// Auto-add mode - skip insurance serial check for auto-add (barcode scan)
+	// Preorder items always require an ID, including when selected by barcode.
+	if (autoAdd && itemToAdd.custom_preorder_code) {
+		cartStore.setPendingItem(itemToAdd, 1)
+		showPreOrderDialog.value = true
+		return
+	}
+
+	// Auto-add mode - skip insurance serial check for other auto-added items.
 	if (autoAdd) {
 		try {
 			console.log("[POSSale] Adding item to cart with autoAdd=true")
@@ -1465,6 +1491,12 @@ async function handleItemSelected(item, autoAdd = false) {
 		return
 	}
 
+	if (item.custom_preorder_code) {
+		cartStore.setPendingItem(itemToAdd, 1)
+		showPreOrderDialog.value = true
+		return
+	}
+
 	// Check for insurance serial number (items with generate_auto_purchase_reciept category)
 	// First check if already available, otherwise fetch from API
 	let requiresInsuranceSrNo = item.requires_insurance_sr_no
@@ -1486,7 +1518,8 @@ async function handleItemSelected(item, autoAdd = false) {
 
 	if (requiresInsuranceSrNo) {
 		cartStore.setPendingItem(item, 1)
-		uiStore.showInsuranceSerialDialog = true
+		selectedInsuranceSupplier.value = null
+		showInsuranceSupplierDialog.value = true
 		return
 	}
 
@@ -1681,6 +1714,11 @@ async function handlePaymentCompleted(paymentData) {
 			// Get item codes from cart before clearing
 			const soldItemCodes = cartStore.invoiceItems.map(item => item.item_code)
 
+			// Set idempotency key so the backend can deduplicate on network retry
+			if (paymentData.idempotency_key) {
+				cartStore.idempotencyKey = paymentData.idempotency_key
+			}
+
 			try {
 				const result = await cartStore.submitInvoice()
 
@@ -1773,6 +1811,12 @@ async function handleOptionSelected(option) {
 				uiStore.showItemSelectionDialog = false
 				uiStore.showBatchSerialDialog = true
 			} else {
+				if (variant.custom_preorder_code) {
+					cartStore.setPendingItem(variant, cartStore.pendingItemQty)
+					uiStore.showItemSelectionDialog = false
+					showPreOrderDialog.value = true
+					return
+				}
 				try {
 					cartStore.addItem(variant, cartStore.pendingItemQty, false, shiftStore.currentProfile)
 					uiStore.showItemSelectionDialog = false
@@ -1805,6 +1849,12 @@ async function handleOptionSelected(option) {
 				uiStore.showItemSelectionDialog = false
 				uiStore.showBatchSerialDialog = true
 			} else {
+				if (itemToAdd.custom_preorder_code) {
+					cartStore.setPendingItem(itemToAdd, qty)
+					uiStore.showItemSelectionDialog = false
+					showPreOrderDialog.value = true
+					return
+				}
 				try {
 					cartStore.addItem(itemToAdd, qty, false, shiftStore.currentProfile)
 					uiStore.showItemSelectionDialog = false
@@ -1937,12 +1987,51 @@ function handleBatchSerialSelected(batchSerial) {
 			...batchSerial,
 			warehouse: shiftStore.profileWarehouse || cartStore.pendingItem.warehouse,
 		}
+		if (itemToAdd.custom_preorder_code) {
+			cartStore.setPendingItem(itemToAdd, qty)
+			showPreOrderDialog.value = true
+			return
+		}
 		try {
 			cartStore.addItem(itemToAdd, qty, false, shiftStore.currentProfile)
 			cartStore.clearPendingItem()
 		} catch (error) {
 			showError(error.message)
 		}
+	}
+}
+
+function handleInsuranceSupplierSelected(result) {
+	selectedInsuranceSupplier.value = result
+	uiStore.showInsuranceSerialDialog = true
+}
+
+async function handlePreOrderIdEntered(result) {
+	if (!cartStore.pendingItem) return
+
+	const itemToAdd = { ...cartStore.pendingItem, custom_pre_order_id: result.pre_order_id }
+	let requiresInsuranceSrNo = itemToAdd.requires_insurance_sr_no
+	if (requiresInsuranceSrNo === undefined && itemToAdd.custom_item_category) {
+		try {
+			const insuranceResult = await call("pos_next.api.items.check_insurance_serial_required", { item_code: itemToAdd.item_code })
+			requiresInsuranceSrNo = insuranceResult?.requires_insurance_sr_no
+		} catch (error) {
+			console.error("[POSSale] Error checking insurance serial requirement:", error)
+		}
+	}
+
+	cartStore.setPendingItem({ ...itemToAdd, requires_insurance_sr_no: !!requiresInsuranceSrNo }, result.quantity || 1)
+	if (requiresInsuranceSrNo) {
+		selectedInsuranceSupplier.value = null
+		showInsuranceSupplierDialog.value = true
+		return
+	}
+
+	try {
+		cartStore.addItem(itemToAdd, result.quantity || 1, false, shiftStore.currentProfile)
+		cartStore.clearPendingItem()
+	} catch (error) {
+		showError(error.message)
 	}
 }
 
@@ -1953,10 +2042,13 @@ function handleInsuranceSerialEntered(result) {
 			...cartStore.pendingItem,
 			quantity: qty,
 			custom_insurance_sr_no: result.insurance_sr_no,
+			custom_insurance_supplier: selectedInsuranceSupplier.value?.insurance_supplier || null,
+			custom_insurance_supplier_address: selectedInsuranceSupplier.value?.insurance_supplier_address || null,
 		}
 		try {
 			cartStore.addItem(itemToAdd, qty, false, shiftStore.currentProfile)
 			cartStore.clearPendingItem()
+			selectedInsuranceSupplier.value = null
 		} catch (error) {
 			showError(error.message)
 		}

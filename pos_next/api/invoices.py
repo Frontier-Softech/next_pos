@@ -698,6 +698,7 @@ def submit_invoice(data, invoice=None):
 
         # ── Extract submission-specific fields ─────────────────────────────
         reclaim_name = data.pop("_reclaim_name", None)  # set by backward-compat block above
+        idempotency_key = data.pop("idempotency_key", None) or None
         advances_data = data.get("advances") or []
         sales_team_data = data.get("sales_team") or []
         finance_lender_data = data.get("custom_finance_lender_payments") or []
@@ -708,6 +709,32 @@ def submit_invoice(data, invoice=None):
         shipping_address = data.get("shipping_address_name")
         discount_amount = flt(data.get("discount_amount") or 0)
         custom_discount_ledger = data.get("custom_discount_ledger") or []
+
+        # ── Idempotency guard: return already-submitted invoice for this key ──
+        # Handles network-retry scenario: if the first request succeeded but the
+        # response never reached the client, a retry with the same key returns the
+        # existing invoice instead of inserting a duplicate (and wasting a number).
+        if idempotency_key:
+            existing_name = frappe.db.get_value(
+                "Sales Invoice",
+                {"custom_idempotency_key": idempotency_key, "docstatus": 1},
+                "name",
+            )
+            if existing_name:
+                frappe.logger().info(
+                    f"[POS Submit] Idempotent replay for key={idempotency_key}: returning {existing_name}"
+                )
+                existing = frappe.get_doc("Sales Invoice", existing_name)
+                return {
+                    "name": existing.name,
+                    "status": existing.docstatus,
+                    "grand_total": existing.grand_total,
+                    "total": existing.total,
+                    "net_total": existing.net_total,
+                    "outstanding_amount": existing.outstanding_amount,
+                    "paid_amount": existing.paid_amount,
+                    "change_amount": getattr(existing, "change_amount", 0),
+                }
 
         # Preserve remarks before any ORM processing
         remarks = data.get("remarks")
@@ -1056,49 +1083,47 @@ def submit_invoice(data, invoice=None):
         try:
             invoice_doc.submit()
         except Exception as submit_error:
-            frappe.log_error(
-                title="POS Invoice Submit Error",
-                message=f"Invoice: {invoice_doc.name}, Error: {str(submit_error)}\n{frappe.get_traceback()}",
-                reference_doctype="Sales Invoice",
-                reference_name=invoice_doc.name,
-            )
+            _invoice_name = invoice_doc.name
+            _error_msg = f"Invoice: {_invoice_name}, Error: {str(submit_error)}\n{frappe.get_traceback()}"
             frappe.errprint(f"POS Invoice Submit Failed: {str(submit_error)}")
+
+            # Rollback BEFORE any cancel attempt. submit() leaves the DB in a partially
+            # committed state (docstatus=1 written by db_update, possibly partial SLEs).
+            # If we call cancel() on that state, ERPNext creates reversal SLEs that
+            # incorrectly reset serial number status back to Active — even though the
+            # original valid invoice already set them to Delivered.
+            frappe.db.rollback()
+
             try:
-                current_doc = frappe.get_doc("Sales Invoice", invoice_doc.name)
-                if current_doc.docstatus == 1:
-                    current_doc.flags.ignore_permissions = True
-                    current_doc.cancel()
-                frappe.delete_doc(
-                    "Sales Invoice", invoice_doc.name, force=True, ignore_permissions=True
+                frappe.log_error(
+                    title="POS Invoice Submit Error",
+                    message=_error_msg,
+                    reference_doctype="Sales Invoice",
+                    reference_name=_invoice_name,
                 )
+                # After rollback the invoice is back to draft (docstatus=0) or gone.
+                # Delete it directly — no cancel needed, no reversal SLEs created.
+                if frappe.db.exists("Sales Invoice", _invoice_name):
+                    frappe.delete_doc(
+                        "Sales Invoice", _invoice_name, force=True, ignore_permissions=True
+                    )
                 frappe.db.commit()
             except Exception:
                 pass
             raise submit_error
 
-        # ── Post-submit: fix outstanding for finance lender invoices ───────
-        # make_gl_entries (POS, update_outstanding="No") calls update_voucher_outstanding
-        # which queries Payment Ledger Entry.  Finance lender rows don't create PLE
-        # entries, so the query returns grand_total as outstanding and writes that to DB
-        # via frappe.db.set_value, overriding whatever the hooks set on the doc object.
-        # We re-override here after submit has finished.
+        # ── Post-submit: reconcile finance lender Journal Entries ──────────
+        # All on_submit hooks (including the lender JE creator) have completed now,
+        # so derive outstanding/status from ERPNext's Payment Ledger. The on_submit
+        # hook also queues this after commit for submission paths outside this API.
         if finance_lender_data:
             try:
-                total_finance = sum(flt(fp.get("amount", 0)) for fp in finance_lender_data)
-                total_standard = sum(flt(p.amount) for p in invoice_doc.payments)
-                total_paid = total_finance + total_standard
-                if total_paid >= flt(invoice_doc.grand_total) - 0.01:
-                    frappe.db.set_value(
-                        "Sales Invoice",
-                        invoice_doc.name,
-                        {"outstanding_amount": 0, "status": "Paid"},
-                        update_modified=False,
-                    )
-                    frappe.db.commit()
-                    invoice_doc.outstanding_amount = 0
+                from pos_next.api.sales_invoice_hooks import reconcile_finance_lender_outstanding
+                reconcile_finance_lender_outstanding(invoice_doc.name)
+                invoice_doc.reload()
             except Exception as fl_err:
                 frappe.log_error(
-                    title="Finance Lender Outstanding Fix Error",
+                    title="Finance Lender Outstanding Reconciliation Error",
                     message=f"Invoice: {invoice_doc.name}, Error: {str(fl_err)}\n{frappe.get_traceback()}",
                 )
 
@@ -1141,6 +1166,21 @@ def submit_invoice(data, invoice=None):
                 "Sales Invoice", invoice_doc.name, "remarks", remarks, update_modified=False
             )
             frappe.db.commit()
+
+        # ── Post-submit: store idempotency key for replay protection ────────
+        if idempotency_key:
+            try:
+                frappe.db.set_value(
+                    "Sales Invoice",
+                    invoice_doc.name,
+                    "custom_idempotency_key",
+                    idempotency_key,
+                    update_modified=False,
+                )
+                frappe.db.commit()
+            except Exception:
+                # Non-fatal: field may not exist yet (before first migrate after install)
+                pass
 
         # ── Post-submit: credit redemption ──────────────────────────────────
         if redeemed_customer_credit and customer_credit_dict:
@@ -1712,7 +1752,7 @@ def apply_offers(invoice_data, selected_offers=None):
         prepared_items_for_pos_offers = [frappe._dict(row) for row in items]
         applied_pos_offer_rules = set()
 
-        for offer_name in pos_offer_names:
+        for offer_name in sorted(pos_offer_names):
             pos_offer = frappe.get_cached_doc("POS Offer", offer_name)
             if pos_offer.disable:
                 continue
@@ -1759,6 +1799,9 @@ def apply_offers(invoice_data, selected_offers=None):
                 item_doc.setdefault("pricing_rules", [])
                 if offer_name not in item_doc["pricing_rules"]:
                     item_doc["pricing_rules"].append(offer_name)
+                item_doc.posa_offers = pos_offer.title
+                item_doc.custom_pos_offer_type = pos_offer.offer_type
+                item_doc.posa_offer_applied = 1
                 offer_applied = True
 
             if offer_applied:

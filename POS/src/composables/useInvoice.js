@@ -22,6 +22,7 @@ export function useInvoice() {
 	const taxRules = ref([]) // Tax rules from POS Profile
 	const taxInclusive = ref(false) // Tax inclusive setting from POS Settings
 	const remarks = ref(null) // Remarks/Narration for Sales Invoice
+	const idempotencyKey = ref('') // Per-payment-attempt UUID for deduplication
 	// Performance: Incrementally maintained aggregates (updated on add/remove/change)
 	// This avoids O(n) array reductions on every reactive change
 	const _cachedSubtotal = ref(0)
@@ -177,8 +178,9 @@ export function useInvoice() {
 		// Insurance serial items (items with custom_insurance_sr_no) should never be merged
 		// Each insurance item must be a separate cart line with qty=1
 		const isInsuranceSerialItem = item.custom_insurance_sr_no || item.requires_insurance_sr_no
+		const isPreorderItem = item.custom_pre_order_id || item.custom_preorder_code
 
-		const existingItem = isInsuranceSerialItem ? null : invoiceItems.value.find(
+		const existingItem = (isInsuranceSerialItem || isPreorderItem) ? null : invoiceItems.value.find(
 			(i) => i.item_code === item.item_code && i.uom === itemUom,
 		)
 
@@ -240,11 +242,16 @@ export function useInvoice() {
 				// Add item_group and brand for offer eligibility checking
 				item_group: item.item_group,
 				brand: item.brand,
+				custom_restrict_discount: item.custom_restrict_discount ? 1 : 0,
+				custom_preorder_code: item.custom_preorder_code ? 1 : 0,
+				custom_pre_order_id: item.custom_pre_order_id || null,
 				// Add tax template information
 				item_tax_template: item.item_tax_template,
 				item_tax_rate: item.item_tax_rate,
 				// Add insurance serial number for insurance items
 				custom_insurance_sr_no: item.custom_insurance_sr_no || null,
+				custom_insurance_supplier: item.custom_insurance_supplier || null,
+				custom_insurance_supplier_address: item.custom_insurance_supplier_address || null,
 				custom_item_category: item.custom_item_category || null,
 				requires_insurance_sr_no: item.requires_insurance_sr_no || false,
 				// Stable unique row identifier — used by updateItemDetails to find the exact
@@ -390,6 +397,11 @@ export function useInvoice() {
 	function updateItemDiscount(itemCode, discountPercentage) {
 		const item = invoiceItems.value.find((i) => i.item_code === itemCode)
 		if (item) {
+			if (item.custom_restrict_discount) {
+				showWarning(__("Manual discounts are restricted for this item. Apply a POS Offer instead."))
+				return false
+			}
+
 			// Validate discount percentage (0-100)
 			let validDiscount = Number.parseFloat(discountPercentage) || 0
 			if (validDiscount < 0) validDiscount = 0
@@ -713,7 +725,13 @@ export function useInvoice() {
 				conversion_factor: item.conversion_factor || 1,
 				discount_percentage: item.discount_percentage || 0,
 				discount_amount: item.discount_amount || 0,
+				posa_offers: item.posa_offers || null,
+				custom_pos_offer_type: item.custom_pos_offer_type || null,
+				posa_offer_applied: item.posa_offer_applied ? 1 : 0,
 				custom_insurance_sr_no: item.custom_insurance_sr_no || null,
+				custom_insurance_supplier: item.custom_insurance_supplier || null,
+				custom_insurance_supplier_address: item.custom_insurance_supplier_address || null,
+				custom_pre_order_id: item.custom_pre_order_id || null,
 				// Allow zero valuation rate for insurance items (items with custom_insurance_sr_no)
 				allow_zero_valuation_rate: item.custom_insurance_sr_no ? 1 : 0,
 			})),
@@ -770,7 +788,13 @@ export function useInvoice() {
 				conversion_factor: item.conversion_factor || 1,
 				discount_percentage: item.discount_percentage || 0,
 				discount_amount: item.discount_amount || 0,
+				posa_offers: item.posa_offers || null,
+				custom_pos_offer_type: item.custom_pos_offer_type || null,
+				posa_offer_applied: item.posa_offer_applied ? 1 : 0,
 				custom_insurance_sr_no: item.custom_insurance_sr_no || null,
+				custom_insurance_supplier: item.custom_insurance_supplier || null,
+				custom_insurance_supplier_address: item.custom_insurance_supplier_address || null,
+				custom_pre_order_id: item.custom_pre_order_id || null,
 				allow_zero_valuation_rate: item.custom_insurance_sr_no ? 1 : 0,
 			})),
 			payments: rawPayments.map((p) => ({
@@ -793,6 +817,7 @@ export function useInvoice() {
 			taxes_and_charges: currentTaxTemplate.value || null,
 			remarks: remarks.value || null,
 			change_amount: remainingAmount.value < 0 ? Math.abs(remainingAmount.value) : 0,
+			idempotency_key: idempotencyKey.value || null,
 		}
 
 		if (rawSalesTeam && rawSalesTeam.length > 0) {
@@ -907,6 +932,7 @@ export function useInvoice() {
 		discountLedger.value = []
 		couponCode.value = null
 		remarks.value = null
+		idempotencyKey.value = ''
 
 		// Reset incremental cache
 		_cachedSubtotal.value = 0
@@ -1079,6 +1105,7 @@ export function useInvoice() {
 		taxRules,
 		taxInclusive,
 		remarks,
+		idempotencyKey,
 		currentTaxTemplate,
 		isInterState,
 
