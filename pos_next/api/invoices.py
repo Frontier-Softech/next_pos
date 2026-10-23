@@ -27,6 +27,46 @@ except Exception:  # pragma: no cover - ERPNext not installed in some environmen
 # ==========================================
 
 
+def populate_pos_pricing_rule_details(invoice_doc):
+    """Record cart-applied Pricing Rules without recalculating POS prices."""
+    item_rules = []
+    applied_item_rules = invoice_doc.flags.pos_applied_item_rules or []
+    for index, item in enumerate(invoice_doc.get("items", [])):
+        rules = applied_item_rules[index] if index < len(applied_item_rules) else []
+        if isinstance(rules, str):
+            rules = json.loads(rules) if rules.startswith("[") else [rules]
+        item_rules.append((item, list(dict.fromkeys(rules))))
+
+    rule_names = list({rule for _, rules in item_rules for rule in rules})
+    valid_rules = {
+        row.name: row for row in frappe.get_all(
+            "Pricing Rule",
+            filters={"name": ["in", rule_names]},
+            fields=["name", "price_or_product_discount", "free_item", "same_item"],
+        )
+    } if rule_names else {}
+    invoice_doc.set("pricing_rules", [])
+    for item, rules in item_rules:
+        # POS Offers also use cart pricing_rules, but are not Pricing Rule links.
+        rules = [rule for rule in rules if rule in valid_rules]
+        for rule in rules:
+            details = valid_rules[rule]
+            # ERPNext reports all earned product rules on the trigger item,
+            # even when their products are absent. Record only the product
+            # row that actually received the promotion in the POS cart.
+            if details.price_or_product_discount == "Product":
+                if not item.get("is_free_item"):
+                    continue
+                if not details.same_item and details.free_item != item.item_code:
+                    continue
+            invoice_doc.append("pricing_rules", {
+                "pricing_rule": rule,
+                "item_code": item.item_code,
+                "child_docname": item.name,
+                "rule_applied": 1,
+            })
+
+
 def get_payment_account(mode_of_payment, company):
     """
     Get account for mode of payment.
@@ -759,7 +799,15 @@ def submit_invoice(data, invoice=None):
         # The naming-series counter is NOT touched until insert().
         invoice_data = {k: v for k, v in data.items() if k != "name"}
         invoice_data["doctype"] = doctype
+        # Keep cart rule names out of ERPNext's pricing engine: with
+        # ignore_pricing_rule=1 it removes item discounts when rules are present.
+        applied_item_rules = []
+        invoice_data["items"] = [dict(item) for item in invoice_data.get("items", [])]
+        for item in invoice_data["items"]:
+            legacy_rules = item.pop("pricing_rules", None)
+            applied_item_rules.append(item.pop("pos_applied_pricing_rules", None) or legacy_rules or [])
         invoice_doc = frappe.get_doc(invoice_data)
+        invoice_doc.flags.pos_applied_item_rules = applied_item_rules
 
         # ── POS Profile: company, currency, branch ─────────────────────────
         pos_profile_doc = None
@@ -1072,6 +1120,7 @@ def submit_invoice(data, invoice=None):
             invoice_doc.name = reclaim_name
         invoice_doc.flags.ignore_permissions = True
         frappe.flags.ignore_account_permission = True
+        invoice_doc.flags.populate_pos_pricing_rules = True
         invoice_doc.insert()
 
         frappe.logger().info(f"[POS Submit] Inserted: {invoice_doc.name}")

@@ -2,6 +2,7 @@ import { createResource } from "frappe-ui"
 import { computed, ref, toRaw } from "vue"
 import { isOffline } from "@/utils/offline"
 import { useSerialNumberStore } from "@/stores/serialNumber"
+import { getItemPricingRules } from "@/utils/pricingRules"
 
 export function useInvoice() {
 	// Serial Number Store for returning serials when items are removed
@@ -735,6 +736,7 @@ export function useInvoice() {
 				posa_offers: item.posa_offers || null,
 				custom_pos_offer_type: item.custom_pos_offer_type || null,
 				posa_offer_applied: item.posa_offer_applied ? 1 : 0,
+				pos_applied_pricing_rules: getItemPricingRules(item),
 				custom_apply_pricing_rule: (
 					item.posa_offer_applied || item.pricing_rules?.length > 0 ||
 					item.promotion_qty > 0 || item.free_qty > 0
@@ -803,6 +805,7 @@ export function useInvoice() {
 				posa_offers: item.posa_offers || null,
 				custom_pos_offer_type: item.custom_pos_offer_type || null,
 				posa_offer_applied: item.posa_offer_applied ? 1 : 0,
+				pos_applied_pricing_rules: getItemPricingRules(item),
 				custom_apply_pricing_rule: (
 					item.posa_offer_applied || item.pricing_rules?.length > 0 ||
 					item.promotion_qty > 0 || item.free_qty > 0

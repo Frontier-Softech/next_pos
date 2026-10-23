@@ -53,6 +53,11 @@ def validate(doc, method=None):
 	if not doc.pos_profile:
 		return
 
+	if doc.flags.populate_pos_pricing_rules:
+		from pos_next.api.invoices import populate_pos_pricing_rule_details
+
+		populate_pos_pricing_rule_details(doc)
+
 	from pos_next.api.tax_utils import apply_tax_inclusive_settings, calculate_taxes_if_needed
 
 	# Apply tax-inclusive settings (filters RCM, sets included_in_print_rate, ensures item amounts)

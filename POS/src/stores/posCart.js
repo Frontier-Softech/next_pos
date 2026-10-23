@@ -262,7 +262,6 @@ export const usePOSCartStore = defineStore("posCart", () => {
 				// Server found a pricing rule - apply server discount
 				item.discount_percentage = serverDiscountPercentage
 				item.discount_amount = serverDiscountAmount
-				item.pricing_rules = serverItem.pricing_rules
 				hasDiscounts = hasServerDiscount
 			} else {
 				// No pricing rules matched for this item
@@ -271,6 +270,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 			}
 
 			// Recalculate item (from useInvoice)
+			item.pricing_rules = hasPricingRules ? serverItem.pricing_rules : []
 			recalculateItem(item)
 		})
 
@@ -295,6 +295,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		// Restore any product rate changed by a previously applied rule.
 		invoiceItems.value.forEach((item) => {
 			item.free_qty = 0
+			item._promotionPricingRules = []
 			item.promotion_qty = 0
 			item.promotion_max_qty = 0
 			item.promotion_rate = 0
@@ -370,6 +371,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 					delete regularItem._promotionOriginal
 					delete regularItem._promotionOriginalIsFreeItem
 					delete regularItem._promotionSetFreeItem
+					regularItem._promotionPricingRules = []
 
 					if (cartItem.serial_no && Number.isInteger(discountedQty)) {
 						const serials = cartItem.serial_no.split("\n").filter((serial) => serial.trim())
@@ -399,6 +401,10 @@ export const usePOSCartStore = defineStore("posCart", () => {
 			} else {
 				cartItem.free_qty = promotionalQty
 			}
+			const ruleNames = Array.isArray(freeItem.pricing_rules)
+				? freeItem.pricing_rules
+				: [freeItem.pricing_rules].filter(Boolean)
+			cartItem._promotionPricingRules.push(...ruleNames)
 		}
 
 		invoiceItems.value.forEach((item) => recalculateItem(item))
