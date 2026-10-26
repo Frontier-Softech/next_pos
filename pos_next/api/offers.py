@@ -115,6 +115,10 @@ class EligibilityFetcher:
 		items_map = EligibilityFetcher._fetch_items(parent_names)
 		item_groups_map = EligibilityFetcher._fetch_item_groups(parent_names)
 		brands_map = EligibilityFetcher._fetch_brands(parent_names)
+		categories_map = {}
+		if frappe.db.exists("DocType", "Pricing Rule Item Category"):
+			for row in frappe.get_all("Pricing Rule Item Category", filters={"parent": ["in", parent_names]}, fields=["parent", "item_category"]):
+				categories_map.setdefault(row.parent, []).append(row.item_category)
 
 		# Combine all maps into OfferEligibility objects
 		eligibility = {}
@@ -123,7 +127,7 @@ class EligibilityFetcher:
 				items=items_map.get(parent, []),
 				item_groups=item_groups_map.get(parent, []),
 				brands=brands_map.get(parent, []),
-				item_categories=[]
+				item_categories=categories_map.get(parent, [])
 			)
 
 		return eligibility
@@ -255,6 +259,8 @@ class OfferBuilder:
 			eligible_item_groups = eligibility.item_groups
 		elif rule["apply_on"] == ApplyOn.BRAND:
 			eligible_brands = eligibility.brands
+		elif rule["apply_on"] == ApplyOn.ITEM_CATEGORY:
+			eligible_item_categories = eligibility.item_categories
 
 		# Determine offer type
 		is_price_discount = rule.get("price_or_product_discount") == DiscountType.PRICE
@@ -309,6 +315,9 @@ class OfferBuilder:
 			eligible_item_groups = eligibility.item_groups
 		elif rule["apply_on"] == ApplyOn.BRAND:
 			eligible_brands = eligibility.brands
+
+		if rule["apply_on"] == ApplyOn.ITEM_CATEGORY:
+			eligible_item_categories = eligibility.item_categories
 
 		discount_method = rule.get("rate_or_discount")
 

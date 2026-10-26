@@ -13,6 +13,7 @@ def after_install():
 	try:
 		log_message("Installing POS Next fixtures", level="info")
 		install_fixtures()
+		ensure_pricing_rule_item_categories()
 		setup_default_print_format()
 		frappe.db.commit()
 		log_message("POS Next installation completed successfully", level="success")
@@ -34,6 +35,7 @@ def after_migrate():
 		setup_default_print_format(quiet=True)
 		ensure_sales_person_branch_doctype(quiet=True)
 		ensure_idempotency_key_field(quiet=True)
+		ensure_pricing_rule_item_categories()
 		frappe.db.commit()
 		log_message("POS Next: Fixtures updated successfully", level="success")
 	except Exception as e:
@@ -44,6 +46,46 @@ def after_migrate():
 		)
 		log_message(f"POS Next: Migration error - {str(e)}", level="error")
 		raise
+
+
+def ensure_pricing_rule_item_categories():
+	"""Keep the site's category tables available across database migrations."""
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	child_doctype = "Pricing Rule Item Category"
+	if not frappe.db.exists("DocType", child_doctype):
+		frappe.get_doc({
+			"doctype": "DocType",
+			"name": child_doctype,
+			"module": "POS Next",
+			"custom": 1,
+			"istable": 1,
+			"editable_grid": 1,
+			"fields": [
+				{
+					"fieldname": "item_category", "label": "Item Category",
+					"fieldtype": "Link", "options": "Item Category",
+					"in_list_view": 1, "reqd": 1, "search_index": 1,
+				},
+				{
+					"fieldname": "uom", "label": "UOM",
+					"fieldtype": "Link", "options": "UOM", "in_list_view": 1,
+				},
+			],
+		}).insert(ignore_permissions=True)
+
+	create_custom_fields({
+		doctype: [{
+			"fieldname": "custom_item_categories",
+			"label": "Apply Rule On Item Category",
+			"fieldtype": "Table",
+			"options": child_doctype,
+			"insert_after": "apply_on",
+			"depends_on": "eval:doc.apply_on == 'Item Category'",
+			"mandatory_depends_on": "eval:doc.apply_on == 'Item Category'",
+		}]
+		for doctype in ("Promotional Scheme", "Pricing Rule")
+	})
 
 
 def install_fixtures(quiet=False):

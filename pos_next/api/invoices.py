@@ -2041,7 +2041,12 @@ def apply_offers(invoice_data, selected_offers=None):
 
         # Call ERPNext pricing engine - it handles all conflicts based on priority
         pricing_doc = frappe.get_doc(dict(pricing_args))
+        category_args = frappe._dict(dict(pricing_args))
         pricing_results = erpnext_apply_pricing_rule(pricing_args, doc=pricing_doc) or []
+        from pos_next.api.category_pricing import apply_category_pricing
+        pricing_results = apply_category_pricing(
+            category_args, pricing_doc, pricing_results or [None] * len(pricing_doc.items)
+        )
 
         if not pricing_results:
             return {"items": items}
