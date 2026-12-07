@@ -594,43 +594,83 @@ def _get_standalone_pricing_rule_offers(company: str, date: str) -> List[Offer]:
 
 @frappe.whitelist()
 def get_active_coupons(customer: str, company: str) -> List[Dict]:
-	"""Get active gift card coupons for a customer"""
-	if not frappe.db.table_exists("POS Coupon"):
-		return []
+	"""Get active gift card coupons for a customer (POS Coupons and ERPNext Coupon Codes)"""
+	coupons = []
 
-	coupons = frappe.get_all(
-		"POS Coupon",
-		filters={
-			"company": company,
-			"coupon_type": "Gift Card",
-			"customer": customer,
-			"used": 0,
-		},
-		fields=["name", "coupon_code", "coupon_name", "valid_from", "valid_upto"],
-	)
+	if frappe.db.table_exists("POS Coupon"):
+		coupons = frappe.get_all(
+			"POS Coupon",
+			filters={
+				"company": company,
+				"coupon_type": "Gift Card",
+				"customer": customer,
+				"used": 0,
+			},
+			fields=["name", "coupon_code", "coupon_name", "valid_from", "valid_upto"],
+		)
+
+	# ERPNext Coupon Codes (Gift Cards assigned to this customer)
+	if customer and frappe.db.table_exists("Coupon Code"):
+		from pos_next.api.erpnext_coupons import validate_erpnext_coupon
+
+		seen = {c.coupon_code for c in coupons}
+		erp_coupons = frappe.get_all(
+			"Coupon Code",
+			filters={"coupon_type": "Gift Card", "customer": customer},
+			fields=["*"],
+		)
+		for c in erp_coupons:
+			if c.coupon_code in seen:
+				continue
+			error, _rule = validate_erpnext_coupon(c, customer=customer, company=company)
+			if error:
+				continue
+			coupons.append(frappe._dict(
+				name=c.name,
+				coupon_code=c.coupon_code,
+				coupon_name=c.coupon_name,
+				valid_from=c.valid_from,
+				valid_upto=c.valid_upto,
+				source="ERPNext",
+			))
 
 	return coupons
 
 
 @frappe.whitelist()
-def validate_coupon(coupon_code: str, customer: str, company: str) -> Dict:
-	"""Validate a coupon code and return its details"""
-	if not frappe.db.table_exists("POS Coupon"):
-		return {"valid": False, "message": _("Coupons are not enabled")}
+def validate_coupon(coupon_code: str, customer: str, company: str, items=None, subtotal=None) -> Dict:
+	"""Validate a coupon code and return its details.
+
+	Looks in POS Coupon first, then in ERPNext's Coupon Code doctype.
+	`items` (the POS cart) is used to compute the discount for ERPNext
+	coupons whose Pricing Rule targets specific items / groups / brands.
+	"""
+	coupon_code = (coupon_code or "").strip()
+	if not coupon_code:
+		return {"valid": False, "message": _("Please enter a coupon code")}
 
 	date = getdate()
 
-	# Fetch coupon with case-insensitive code matching
-	# Note: coupon_code field is unique, so we can fetch directly
-	coupon = frappe.db.get_value(
-		"POS Coupon",
-		{"coupon_code": coupon_code, "company": company},
-		["*"],
-		as_dict=1
-	)
+	coupon = None
+	if frappe.db.table_exists("POS Coupon"):
+		coupon = frappe.db.get_value(
+			"POS Coupon",
+			{"coupon_code": coupon_code, "company": company},
+			["*"],
+			as_dict=1
+		)
 
 	if not coupon:
-		return {"valid": False, "message": _("Invalid coupon code")}
+		return _validate_erpnext_coupon_for_pos(coupon_code, customer, company, items, subtotal)
+
+	# POS Coupon that mirrors an ERPNext Coupon Code: use the ERPNext coupon
+	# (item-level discount from its Pricing Rule) instead of a whole-bill discount.
+	if not coupon.disabled and coupon.get("erpnext_coupon_code") and frappe.db.exists(
+		"Coupon Code", coupon.erpnext_coupon_code
+	):
+		return _validate_erpnext_coupon_for_pos(
+			coupon.erpnext_coupon_code, customer, company, items, subtotal
+		)
 
 	if coupon.disabled:
 		return {"valid": False, "message": _("This coupon is disabled")}
@@ -659,3 +699,152 @@ def validate_coupon(coupon_code: str, customer: str, company: str) -> Dict:
 		"valid": True,
 		"coupon": coupon
 	}
+
+
+def _validate_erpnext_coupon_for_pos(coupon_code, customer, company, items=None, subtotal=None):
+	"""Validate an ERPNext Coupon Code and return it in POS Coupon shape."""
+	from pos_next.api.erpnext_coupons import (
+		build_pos_coupon_payload,
+		calculate_erpnext_coupon_discount,
+		find_erpnext_coupon,
+		validate_erpnext_coupon,
+	)
+
+	erp_coupon = find_erpnext_coupon(coupon_code)
+	if not erp_coupon:
+		return {"valid": False, "message": _("Invalid coupon code")}
+
+	error, rule = validate_erpnext_coupon(erp_coupon, customer=customer, company=company)
+	if error:
+		return {"valid": False, "message": error}
+
+	discount_info = calculate_erpnext_coupon_discount(
+		rule, items, subtotal=flt(subtotal) if subtotal is not None else None
+	)
+	if discount_info.get("message"):
+		return {"valid": False, "message": discount_info["message"]}
+
+	return {
+		"valid": True,
+		"coupon": build_pos_coupon_payload(erp_coupon, rule, discount_info),
+	}
+
+
+def _coupon_applies_to(rule):
+	"""Human label for what an ERPNext coupon's Pricing Rule applies to."""
+	apply_on = rule.apply_on or "Transaction"
+	if apply_on == "Item Code":
+		names = [
+			frappe.get_cached_value("Item", d.item_code, "item_name") or d.item_code
+			for d in rule.items
+		]
+	elif apply_on == "Item Group":
+		names = [d.item_group for d in rule.item_groups]
+	elif apply_on == "Brand":
+		names = [d.brand for d in rule.brands]
+	else:
+		names = []
+	names = [n for n in names if n]
+	if not names:
+		return _("All Items")
+	if len(names) > 2:
+		return _("{0}, {1} +{2} more").format(names[0], names[1], len(names) - 2)
+	return ", ".join(names)
+
+
+def _coupon_discount_text(rule=None, pos_coupon=None):
+	if rule:
+		if rule.rate_or_discount == "Discount Percentage":
+			return _("{0}% off").format(f"{flt(rule.discount_percentage):g}")
+		if rule.rate_or_discount == "Discount Amount":
+			return _("{0} off per unit").format(frappe.format_value(rule.discount_amount, {"fieldtype": "Currency"}))
+		if rule.rate_or_discount == "Rate":
+			return _("Special price {0}").format(frappe.format_value(rule.rate, {"fieldtype": "Currency"}))
+	if pos_coupon:
+		if pos_coupon.discount_type == "Percentage":
+			return _("{0}% off").format(f"{flt(pos_coupon.discount_percentage):g}")
+		return _("{0} off").format(frappe.format_value(pos_coupon.discount_amount, {"fieldtype": "Currency"}))
+	return ""
+
+
+@frappe.whitelist()
+def get_available_coupons(customer=None, company=None, pos_profile=None, items=None):
+	"""Coupons this customer can use right now (POS Coupons + ERPNext Coupon Codes).
+
+	Each entry has `applies_to` (item / item group / brand names, or "All Items"),
+	`discount_text`, and `eligible` (whether the given cart has qualifying items).
+	"""
+	from pos_next.api.erpnext_coupons import (
+		calculate_erpnext_coupon_discount,
+		validate_erpnext_coupon,
+	)
+
+	if not company and pos_profile:
+		company = frappe.db.get_value("POS Profile", pos_profile, "company")
+
+	has_items = bool(items and items not in ("[]", []))
+	result = []
+	seen = set()
+
+	# ERPNext Coupon Codes: general promotional ones + gift cards for this customer
+	if frappe.db.table_exists("Coupon Code"):
+		erp_coupons = frappe.get_all("Coupon Code", fields=["*"], order_by="modified desc")
+		for c in erp_coupons:
+			if c.customer and c.customer != customer:
+				continue
+			error, rule = validate_erpnext_coupon(c, customer=customer, company=company)
+			if error:
+				continue
+			eligible = None
+			discount = 0
+			if has_items:
+				info = calculate_erpnext_coupon_discount(rule, items)
+				eligible = not info.get("message")
+				discount = info.get("discount") or 0
+			seen.add((c.coupon_code or "").upper())
+			result.append(frappe._dict(
+				name=c.name,
+				coupon_code=c.coupon_code,
+				coupon_name=c.coupon_name,
+				coupon_type=c.coupon_type,
+				customer=c.customer,
+				valid_upto=c.valid_upto,
+				source="ERPNext",
+				applies_to=_coupon_applies_to(rule),
+				discount_text=_coupon_discount_text(rule=rule),
+				eligible=eligible,
+				discount=discount,
+			))
+
+	# POS Coupons
+	if frappe.db.table_exists("POS Coupon"):
+		date = getdate()
+		filters = {"disabled": 0}
+		if company:
+			filters["company"] = company
+		for c in frappe.get_all("POS Coupon", filters=filters, fields=["*"], order_by="modified desc"):
+			if (c.coupon_code or "").upper() in seen:
+				continue
+			if c.customer and c.customer != customer:
+				continue
+			if c.coupon_type == "Gift Card" and (not c.customer or c.used):
+				continue
+			if c.maximum_use and (c.used or 0) >= c.maximum_use:
+				continue
+			if (c.valid_from and getdate(c.valid_from) > date) or (c.valid_upto and getdate(c.valid_upto) < date):
+				continue
+			result.append(frappe._dict(
+				name=c.name,
+				coupon_code=c.coupon_code,
+				coupon_name=c.coupon_name,
+				coupon_type=c.coupon_type,
+				customer=c.customer,
+				valid_upto=c.valid_upto,
+				source="POS",
+				applies_to=_("Whole Bill"),
+				discount_text=_coupon_discount_text(pos_coupon=c),
+				eligible=None if not has_items else True,
+				discount=0,
+			))
+
+	return result

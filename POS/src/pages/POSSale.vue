@@ -465,6 +465,7 @@
 			:pos-profile="shiftStore.profileName"
 			:initial-name="uiStore.initialCustomerName"
 			:edit-customer="customerToEdit"
+			:missing-fields="customerMissingFields"
 			@customer-created="handleCustomerCreated"
 			@customer-updated="handleCustomerUpdated"
 		/>
@@ -1565,11 +1566,44 @@ function handleAdditionalDiscountUpdate(discountAmount) {
 	cartStore.rebuildIncrementalCache()
 }
 
-function handleCustomerSelected(selectedCustomer) {
+// Mandatory customer details (Email ID, Profession, Address Line 1) missing for
+// the selected customer; non-empty while the "complete details" popup is open.
+const customerMissingFields = ref([])
+
+/**
+ * Check the customer for missing mandatory details and, if any are missing,
+ * open the Edit Customer popup. Returns true when details are complete.
+ * The POS profile's default (walk-in) customer is never checked.
+ */
+async function ensureCustomerDetails(customer) {
+	const customerName = customer?.name || customer
+	if (!customerName || offlineStore.isOffline) return true
+	if (customerName === shiftStore.profileCustomer) return true
+	try {
+		const res = await call("pos_next.api.customers.get_customer_missing_details", {
+			customer: customerName,
+		})
+		const result = res?.message || res
+		const missing = result?.missing || []
+		if (!missing.length) return true
+		customerMissingFields.value = missing
+		customerToEdit.value = { ...(typeof customer === "object" ? customer : {}), ...(result.customer || {}) }
+		uiStore.showCreateCustomerDialog = true
+		return false
+	} catch (error) {
+		log.error("Error checking customer details:", error)
+		return true
+	}
+}
+
+async function handleCustomerSelected(selectedCustomer) {
 	if (selectedCustomer) {
 		cartStore.setCustomer(selectedCustomer)
 		uiStore.showCustomerDialog = false
 		showSuccess(__('{0} selected', [selectedCustomer.customer_name]))
+
+		const complete = await ensureCustomerDetails(selectedCustomer)
+		if (!complete) return // payment (if pending) continues after the details are saved
 
 		if (pendingPaymentAfterCustomer.value) {
 			pendingPaymentAfterCustomer.value = false
@@ -1581,24 +1615,37 @@ function handleCustomerSelected(selectedCustomer) {
 }
 
 function handleCreateCustomer(searchValue) {
+	customerMissingFields.value = []
 	customerToEdit.value = null
 	uiStore.setInitialCustomerName(searchValue || "")
 	uiStore.showCreateCustomerDialog = true
 }
 
 function handleEditCustomer(customer) {
+	customerMissingFields.value = []
 	customerToEdit.value = customer
 	uiStore.showCreateCustomerDialog = true
 }
 
-function handleCustomerUpdated(updatedCustomer) {
+async function handleCustomerUpdated(updatedCustomer) {
+	const wasCompleting = customerMissingFields.value.length > 0
 	cartStore.setCustomer(updatedCustomer)
 	customerToEdit.value = null
+	customerMissingFields.value = []
 	uiStore.showCreateCustomerDialog = false
 	showSuccess(__('{0} updated successfully', [updatedCustomer.customer_name]))
+
+	if (wasCompleting) {
+		// Re-check; reopens the popup if something is still missing
+		const complete = await ensureCustomerDetails(updatedCustomer)
+		if (complete && pendingPaymentAfterCustomer.value) {
+			pendingPaymentAfterCustomer.value = false
+			uiStore.showPaymentDialog = true
+		}
+	}
 }
 
-function handleProceedToPayment() {
+async function handleProceedToPayment() {
 	if (cartStore.isEmpty) {
 		showWarning(__("Please add items to cart before proceeding to payment"))
 		return
@@ -1610,6 +1657,15 @@ function handleProceedToPayment() {
 		uiStore.showCustomerDialog = true
 		pendingPaymentAfterCustomer.value = true
 		return
+	}
+
+	if (customerValue) {
+		const complete = await ensureCustomerDetails(cartStore.customer)
+		if (!complete) {
+			showWarning(__("Please complete the customer's details before payment"))
+			pendingPaymentAfterCustomer.value = true
+			return
+		}
 	}
 
 	uiStore.showPaymentDialog = true

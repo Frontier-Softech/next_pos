@@ -267,8 +267,8 @@
                                                 <path fill-rule="evenodd" d="M4 2a2 2 0 00-2 2v11a3 3 0 106 0V4a2 2 0 00-2-2H4zm1 14a1 1 0 100-2 1 1 0 000 2zm5-1.757l4.9-4.9a2 2 0 000-2.828L13.485 5.1a2 2 0 00-2.828 0L10 5.757v8.486zM16 18H9.071l6-6H16a2 2 0 012 2v2a2 2 0 01-2 2z" clip-rule="evenodd"/>
                                         </svg>
                                         <span class="text-[11px] font-bold text-purple-700">{{ __('Coupon') }}</span>
-                                        <span v-if="availableGiftCards.length > 0" class="bg-purple-600 text-white text-[9px] font-bold rounded-full px-1.5 py-0.5 flex-shrink-0 min-w-[16px] text-center">
-                                                {{ availableGiftCards.length }}
+                                        <span v-if="couponBadgeCount > 0" class="bg-purple-600 text-white text-[9px] font-bold rounded-full px-1.5 py-0.5 flex-shrink-0 min-w-[16px] text-center">
+                                                {{ couponBadgeCount }}
                                         </span>
                                 </button>
                         </div>
@@ -973,11 +973,20 @@ if (!isOffline()) {
  * @endpoint pos_next.api.offers.get_active_coupons
  */
 const giftCardsResource = createResource({
-	url: "pos_next.api.offers.get_active_coupons",
+	url: "pos_next.api.offers.get_available_coupons",
 	makeParams() {
 		return {
 			customer: props.customer?.name || props.customer,
-			company: props.posProfile, // Will get company from profile
+			pos_profile: props.posProfile,
+			items: JSON.stringify(
+				(props.items || []).map((i) => ({
+					item_code: i.item_code,
+					quantity: i.quantity,
+					price_list_rate: i.price_list_rate,
+					rate: i.rate,
+					is_free_item: i.is_free_item,
+				})),
+			),
 		}
 	},
 	auto: false,
@@ -987,19 +996,38 @@ const giftCardsResource = createResource({
 })
 
 /**
- * Watch for customer changes to load their gift cards.
- * Reloads gift cards resource when customer is selected (and online).
- * Clears gift cards when customer is removed or offline.
+ * Coupon button badge: number of coupons usable with the items in the cart.
  */
-watch(
-	() => props.customer,
-	(newCustomer) => {
-		if (newCustomer && props.posProfile && !isOffline()) {
+const couponBadgeCount = computed(() => {
+	if (!(props.items || []).length) return 0
+	// Only coupons the server confirmed for the items in the cart
+	return (availableGiftCards.value || []).filter((c) => c.eligible === true).length
+})
+
+let couponReloadTimer = null
+function reloadAvailableCoupons() {
+	clearTimeout(couponReloadTimer)
+	couponReloadTimer = setTimeout(() => {
+		if (props.customer && props.posProfile && !isOffline()) {
 			giftCardsResource.reload()
 		} else {
 			availableGiftCards.value = []
 		}
-	},
+	}, 400)
+}
+
+/**
+ * Reload available coupons when the customer changes or the cart's items /
+ * quantities change (eligibility depends on what is in the cart).
+ */
+watch(
+	[
+		() => props.customer?.name || props.customer,
+		() => props.posProfile,
+		() => (props.items || []).map((i) => `${i.item_code}:${i.quantity}`).join(","),
+	],
+	reloadAvailableCoupons,
+	{ immediate: true },
 )
 
 /**

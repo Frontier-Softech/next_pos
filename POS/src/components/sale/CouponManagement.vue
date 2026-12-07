@@ -114,6 +114,14 @@
 									>
 										{{ __('Gift') }}
 									</Badge>
+									<Badge
+										v-if="coupon.source === 'ERPNext'"
+										variant="subtle"
+										theme="blue"
+										size="sm"
+									>
+										{{ __('ERPNext') }}
+									</Badge>
 								</div>
 								<p class="text-xs text-gray-500 mt-0.5 truncate">{{ coupon.coupon_name }}</p>
 							</div>
@@ -857,6 +865,11 @@ function handleCreateNew() {
 
 function handleSelectCoupon(coupon) {
 	if (isCreating.value) return
+	// ERPNext Coupon Codes are managed in ERPNext (Selling > Coupon Code)
+	if (coupon.source === "ERPNext") {
+		window.open(`/app/coupon-code/${encodeURIComponent(coupon.name)}`, "_blank")
+		return
+	}
 	selectedCoupon.value = coupon
 }
 

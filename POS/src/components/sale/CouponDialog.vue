@@ -35,8 +35,8 @@
 					<p class="text-xs text-gray-500 mt-1">{{ __('Code is case-insensitive') }}</p>
 				</div>
 
-				<!-- My Gift Cards -->
-				<div v-if="giftCards.length > 0 && !appliedDiscount">
+				<!-- Available Coupons, grouped by what they apply to -->
+				<div v-if="usableCoupons.length > 0 && !appliedDiscount">
 					<label class="block text-sm font-medium text-gray-700 mb-2 text-start">
 						<div class="flex items-center gap-2">
 							<svg class="w-4 h-4 text-purple-600" fill="currentColor" viewBox="0 0 20 20">
@@ -45,38 +45,39 @@
 									d="M18 9H2v5a2 2 0 002 2h12a2 2 0 002-2V9zM4 13a1 1 0 011-1h1a1 1 0 110 2H5a1 1 0 01-1-1zm5-1a1 1 0 100 2h1a1 1 0 100-2H9z"
 									clip-rule="evenodd" />
 							</svg>
-							<span>{{ __('My Gift Cards ({0})', [giftCards.length]) }}</span>
+							<span>{{ __('Available Coupons ({0})', [usableCoupons.length]) }}</span>
 						</div>
 					</label>
-					<div class="flex flex-col gap-2 max-h-60 overflow-y-auto pe-1">
-						<div v-for="card in giftCards" :key="card.coupon_code" @click="applyGiftCard(card)"
-							class="bg-gradient-to-r from-purple-50 to-pink-50 border border-purple-200 rounded-lg p-3 cursor-pointer hover:shadow-md hover:border-purple-400 transition-all">
-							<div class="flex items-center justify-between">
-								<div class="flex-1">
-									<div class="flex items-center gap-2">
-										<div
-											class="w-8 h-8 bg-purple-100 rounded-full flex items-center justify-center">
-											<svg class="w-4 h-4 text-purple-600" fill="currentColor"
-												viewBox="0 0 20 20">
-												<path d="M4 4a2 2 0 00-2 2v1h16V6a2 2 0 00-2-2H4z" />
-												<path fill-rule="evenodd"
-													d="M18 9H2v5a2 2 0 002 2h12a2 2 0 002-2V9zM4 13a1 1 0 011-1h1a1 1 0 110 2H5a1 1 0 01-1-1zm5-1a1 1 0 100 2h1a1 1 0 100-2H9z"
-													clip-rule="evenodd" />
-											</svg>
+					<div class="flex flex-col gap-3 max-h-72 overflow-y-auto pe-1">
+						<div v-for="group in couponGroups" :key="group.label">
+							<p class="text-xs font-semibold mb-1.5 text-start text-purple-800">
+								{{ group.label }} - {{ group.coupons.length === 1 ? __('1 Coupon') : __('{0} Coupons', [group.coupons.length]) }}
+							</p>
+							<div class="flex flex-col gap-2">
+								<div v-for="card in group.coupons" :key="card.coupon_code" @click="applyGiftCard(card)"
+									class="rounded-lg p-3 cursor-pointer transition-all border bg-gradient-to-r from-purple-50 to-pink-50 border-purple-200 hover:shadow-md hover:border-purple-400">
+									<div class="flex items-center justify-between gap-2">
+										<div class="flex-1 min-w-0 text-start">
+											<div class="flex items-center gap-2 flex-wrap">
+												<h4 class="text-sm font-bold text-gray-900">{{ card.discount_text || __('Coupon') }}</h4>
+												<span v-if="card.coupon_type === 'Gift Card'"
+													class="text-[10px] font-bold text-purple-700 bg-purple-100 rounded px-1.5 py-0.5">
+													{{ __('Gift Card') }}
+												</span>
+											</div>
+											<p class="text-xs text-gray-600 truncate">
+												<span v-if="card.discount > 0">{{ __('You save {0}', [formatCurrency(card.discount)]) }}</span>
+												<span v-if="card.discount > 0 && card.valid_upto"> · </span>
+												<span v-if="card.valid_upto">{{ __('Valid till {0}', [card.valid_upto]) }}</span>
+											</p>
 										</div>
-										<div class="flex-1">
-											<h4 class="text-sm font-bold text-gray-900">
-												{{ card.coupon_code }}
-											</h4>
-											<p class="text-xs text-gray-600">{{ card.coupon_name }}</p>
-										</div>
+										<svg class="w-5 h-5 text-purple-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+											<path fill-rule="evenodd"
+												d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
+												clip-rule="evenodd" />
+										</svg>
 									</div>
 								</div>
-								<svg class="w-5 h-5 text-purple-600" fill="currentColor" viewBox="0 0 20 20">
-									<path fill-rule="evenodd"
-										d="M7.293 14.707a1 1 0 010-1.414L10.586 10 7.293 6.707a1 1 0 011.414-1.414l4 4a1 1 0 010 1.414l-4 4a1 1 0 01-1.414 0z"
-										clip-rule="evenodd" />
-								</svg>
 							</div>
 						</div>
 					</div>
@@ -98,8 +99,8 @@
 					</div>
 					<div class="bg-white rounded-lg p-3">
 						<div class="flex justify-between items-center mb-2">
-							<span class="text-xs text-gray-600">{{ __('Coupon Code') }}</span>
-							<span class="text-sm font-bold text-gray-900">{{ appliedDiscount.code }}</span>
+							<span class="text-xs text-gray-600">{{ __('Coupon') }}</span>
+							<span class="text-sm font-bold text-gray-900">{{ appliedDiscount.label || appliedDiscount.code }}</span>
 						</div>
 						<div class="flex justify-between items-center">
 							<span class="text-xs text-gray-600">{{ __('Discount Amount') }}</span>
@@ -147,7 +148,7 @@
 <script setup>
 import { formatCurrency as formatCurrencyUtil } from "@/utils/currency"
 import { Button, Dialog, Input, createResource } from "frappe-ui"
-import { ref, watch } from "vue"
+import { computed, ref, watch } from "vue"
 import { useInvoice } from "@/composables/useInvoice"
 import { useToast } from "@/composables/useToast"
 
@@ -191,17 +192,43 @@ const errorMessage = ref("")
 
 // Resource to load gift cards
 const giftCardsResource = createResource({
-	url: "pos_next.api.offers.get_active_coupons",
+	url: "pos_next.api.offers.get_available_coupons",
 	makeParams() {
 		return {
 			customer: props.customer,
 			company: props.company,
+			pos_profile: props.posProfile,
+			items: JSON.stringify(
+				(props.items || []).map((i) => ({
+					item_code: i.item_code,
+					quantity: i.quantity,
+					price_list_rate: i.price_list_rate,
+					rate: i.rate,
+					is_free_item: i.is_free_item,
+				})),
+			),
 		}
 	},
 	auto: false,
 	onSuccess(data) {
 		giftCards.value = data?.message || data || []
 	},
+})
+
+// Only coupons that apply to the items currently in the cart
+const usableCoupons = computed(() =>
+	(props.items || []).length ? giftCards.value.filter((c) => c.eligible === true) : [],
+)
+
+// Group coupons by what they apply to (item / item group / brand)
+const couponGroups = computed(() => {
+	const groups = new Map()
+	for (const card of usableCoupons.value) {
+		const label = card.applies_to || __("Whole Bill")
+		if (!groups.has(label)) groups.set(label, { label, coupons: [] })
+		groups.get(label).coupons.push(card)
+	}
+	return [...groups.values()]
 })
 
 // Resource to validate coupon
@@ -212,6 +239,19 @@ const couponResource = createResource({
 			coupon_code: couponCode.value,
 			customer: props.customer,
 			company: props.company,
+			subtotal: props.subtotal,
+			// Cart lines let the server work out item/group-specific ERPNext coupons
+			items: JSON.stringify(
+				(props.items || []).map((i) => ({
+					item_code: i.item_code,
+					quantity: i.quantity,
+					rate: i.rate,
+					price_list_rate: i.price_list_rate,
+					// Pre-coupon line discount (coupon is recalculated from the selling price)
+					discount_amount: i._couponOriginal ? i._couponOriginal.discount_amount : i.discount_amount,
+					is_free_item: i.is_free_item,
+				})),
+			),
 		}
 	},
 	auto: false,
@@ -222,6 +262,7 @@ watch(
 	(val) => {
 		show.value = val
 		if (val) {
+			giftCards.value = []
 			loadGiftCards()
 			errorMessage.value = ""
 			couponCode.value = ""
@@ -282,6 +323,26 @@ async function applyCoupon() {
 		}
 
 		const coupon = validationData.coupon
+
+		// ERPNext Coupon Code: discount is applied on the eligible item lines
+		if (coupon.mode === "item") {
+			const label = [coupon.applies_to, coupon.discount_text].filter(Boolean).join(" - ")
+			appliedDiscount.value = {
+				name: label || __("Coupon"),
+				label: label,
+				code: coupon.coupon_code,
+				mode: "item",
+				percentage: coupon.rate_or_discount === "Discount Percentage" ? coupon.rule_discount_percentage : 0,
+				amount: coupon.calculated_discount,
+				type: "Item",
+				coupon: coupon,
+				pricing_rule: coupon.pricing_rule,
+				item_discounts: coupon.item_discounts || [],
+			}
+			emit("discount-applied", appliedDiscount.value)
+			errorMessage.value = ""
+			return
+		}
 
 		// Check minimum amount (on subtotal before tax)
 		if (coupon.min_amount && props.subtotal < coupon.min_amount) {

@@ -45,7 +45,7 @@ def populate_pos_pricing_rule_details(invoice_doc):
             fields=["name", "price_or_product_discount", "free_item", "same_item"],
         )
     } if rule_names else {}
-    invoice_doc.set("pricing_rules", [])
+    desired = []
     for item, rules in item_rules:
         # POS Offers also use cart pricing_rules, but are not Pricing Rule links.
         rules = [rule for rule in rules if rule in valid_rules]
@@ -59,12 +59,37 @@ def populate_pos_pricing_rule_details(invoice_doc):
                     continue
                 if not details.same_item and details.free_item != item.item_code:
                     continue
-            invoice_doc.append("pricing_rules", {
+            desired.append({
                 "pricing_rule": rule,
                 "item_code": item.item_code,
                 "child_docname": item.name,
                 "rule_applied": 1,
             })
+
+    # This runs on every validate (insert, then again on submit), after ERPNext
+    # has emptied the table in set_missing_item_details. Appending fresh rows
+    # gives them new names, so the activity log shows "removed 1 row / added
+    # 1 row" for the same rule. Reuse the saved rows' names instead, so an
+    # unchanged rule stays the same row.
+    def _key(row):
+        return (row.get("pricing_rule"), row.get("item_code"), row.get("child_docname"))
+
+    current = invoice_doc.get("pricing_rules", [])
+    if [_key(row) for row in current] == [_key(row) for row in desired]:
+        return
+
+    saved_rows = {}
+    if not invoice_doc.is_new():
+        before = invoice_doc.get_doc_before_save()
+        for row in (before.get("pricing_rules", []) if before else []):
+            saved_rows.setdefault(_key(row), row)
+
+    invoice_doc.set("pricing_rules", [])
+    for row in desired:
+        saved = saved_rows.pop(_key(row), None)
+        if saved:
+            row = dict(row, name=saved.name, creation=saved.creation, owner=saved.owner)
+        invoice_doc.append("pricing_rules", row)
 
 
 def get_payment_account(mode_of_payment, company):
@@ -656,8 +681,11 @@ def update_invoice(data):
                 if not coupon_result.get("valid"):
                     frappe.throw(_(coupon_result.get("msg", "Invalid coupon code")))
 
-                # Store coupon code on invoice for tracking
-                invoice_doc.coupon_code = coupon_code
+                # Sales Invoice.coupon_code links to ERPNext "Coupon Code";
+                # only set it when such a record exists (POS-only coupons would
+                # fail link validation). ERPNext then tracks usage itself.
+                from pos_next.api.erpnext_coupons import resolve_invoice_coupon_link
+                invoice_doc.coupon_code = resolve_invoice_coupon_link(coupon_code)
 
         # Handle custom_finance_lender_payments if provided
         finance_lender_payments = data.get("custom_finance_lender_payments")
@@ -1050,7 +1078,8 @@ def submit_invoice(data, invoice=None):
             )
             if not coupon_result.get("valid"):
                 frappe.throw(_(coupon_result.get("msg", "Invalid coupon code")))
-            invoice_doc.coupon_code = coupon_code
+            from pos_next.api.erpnext_coupons import resolve_invoice_coupon_link
+            invoice_doc.coupon_code = resolve_invoice_coupon_link(coupon_code)
 
         # ── Finance lender payments ─────────────────────────────────────────
         if finance_lender_data:

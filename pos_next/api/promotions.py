@@ -614,6 +614,53 @@ def get_coupons(company=None, include_disabled=False, coupon_type=None):
 		else:
 			coupon["usage_percent"] = 0
 
+	# Also include ERPNext Coupon Codes (Selling > Coupon Code), read-only in POS
+	if frappe.db.table_exists("Coupon Code") and (not coupon_type or coupon_type in ("Promotional", "Gift Card")):
+		existing_codes = {c.coupon_code for c in coupons}
+		cc = frappe.qb.DocType("Coupon Code")
+		pr = frappe.qb.DocType("Pricing Rule")
+		query = (
+			frappe.qb.from_(cc)
+			.left_join(pr).on(cc.pricing_rule == pr.name)
+			.select(
+				cc.name, cc.coupon_name, cc.coupon_code, cc.coupon_type, cc.customer,
+				cc.valid_from, cc.valid_upto, cc.maximum_use, cc.used, cc.pricing_rule,
+				pr.company, pr.disable, pr.rate_or_discount, pr.discount_percentage,
+				pr.discount_amount, pr.apply_on,
+			)
+			.orderby(cc.modified, order=frappe.qb.desc)
+		)
+		if company:
+			query = query.where((pr.company == company) | (pr.company.isnull()))
+		if coupon_type:
+			query = query.where(cc.coupon_type == coupon_type)
+
+		for c in query.run(as_dict=True):
+			if c.coupon_code in existing_codes:
+				continue
+			c["source"] = "ERPNext"
+			c["disabled"] = 1 if c.get("disable") else 0
+			if not include_disabled and c["disabled"]:
+				continue
+			c["customer_name"] = (
+				frappe.db.get_value("Customer", c.customer, "customer_name") if c.customer else None
+			)
+			c["one_use"] = 0
+			c["campaign"] = None
+			c["used"] = c.used or 0
+			if c.disabled:
+				c["status"] = "Disabled"
+			elif c.valid_from and getdate(c.valid_from) > today:
+				c["status"] = "Not Started"
+			elif c.valid_upto and getdate(c.valid_upto) < today:
+				c["status"] = "Expired"
+			elif c.maximum_use and c.used >= c.maximum_use:
+				c["status"] = "Exhausted"
+			else:
+				c["status"] = "Active"
+			c["usage_percent"] = (c.used / c.maximum_use) * 100 if c.maximum_use else 0
+			coupons.append(c)
+
 	return coupons
 
 

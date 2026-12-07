@@ -2,6 +2,7 @@ import { useInvoice } from "@/composables/useInvoice"
 import { usePOSOffersStore } from "@/stores/posOffers"
 import { usePOSSettingsStore } from "@/stores/posSettings"
 import { parseError } from "@/utils/errorHandler"
+import { call } from "@/utils/apiWrapper"
 import {
 	checkStockAvailability,
 	formatStockError,
@@ -43,6 +44,7 @@ export const usePOSCartStore = defineStore("posCart", () => {
 		setDefaultCustomer,
 		applyDiscount,
 		removeDiscount,
+		couponCode,
 		applyOffersResource,
 		getItemDetailsResource,
 		recalculateItem,
@@ -192,7 +194,16 @@ export const usePOSCartStore = defineStore("posCart", () => {
 
 	// Discount & Offer Management
 	function applyDiscountToCart(discount) {
-		applyDiscount(discount)
+		clearCouponItemDiscounts()
+		if (discount?.mode === "item") {
+			// ERPNext Coupon Code: discount goes on the eligible item lines
+			removeDiscount()
+			applyCouponItemDiscounts(discount.item_discounts, discount.pricing_rule)
+			couponCode.value = discount.code
+			_couponCartKey = buildCouponCartKey()
+		} else {
+			applyDiscount(discount)
+		}
 		appliedCoupon.value = discount
 		showSuccess(__('{0} applied successfully', [discount.name]))
 	}
@@ -200,9 +211,111 @@ export const usePOSCartStore = defineStore("posCart", () => {
 	function removeDiscountFromCart() {
 		suppressOfferReapply.value = true
 		appliedOffers.value = []
+		clearCouponItemDiscounts()
 		removeDiscount()
 		appliedCoupon.value = null
+		_couponCartKey = ""
 		showSuccess(__("Discount has been removed from cart"))
+	}
+
+	// ---- ERPNext Coupon Code (item-level) support ----
+	let _couponCartKey = ""
+	let _couponRevalidating = false
+
+	function buildCouponCartKey() {
+		return invoiceItems.value
+			.map((i) => `${i.item_code}:${i.quantity}:${i.price_list_rate || i.rate}:${i.is_free_item ? 1 : 0}`)
+			.join(",")
+	}
+
+	function clearCouponItemDiscounts() {
+		let changed = false
+		invoiceItems.value.forEach((item) => {
+			if (!item._couponOriginal) return
+			item.discount_percentage = item._couponOriginal.discount_percentage
+			item.discount_amount = item._couponOriginal.discount_amount
+			delete item._couponOriginal
+			item._couponPricingRules = []
+			recalculateItem(item)
+			changed = true
+		})
+		if (changed) rebuildIncrementalCache()
+	}
+
+	function applyCouponItemDiscounts(lines, pricingRule) {
+		for (const line of lines || []) {
+			const item = invoiceItems.value[line.index]
+			if (!item || item.item_code !== line.item_code) continue
+			// Don't stack on top of an offer / pricing rule already on this line
+			const otherRules = (item.pricing_rules || []).filter((r) => r !== pricingRule)
+			if (otherRules.length || (item._promotionPricingRules || []).length) continue
+
+			item._couponOriginal = {
+				discount_percentage: item.discount_percentage || 0,
+				discount_amount: item.discount_amount || 0,
+			}
+			item.discount_percentage = Number.parseFloat(line.discount_percentage) || 0
+			item.discount_amount = Number.parseFloat(line.discount_amount) || 0
+			item._couponPricingRules = pricingRule ? [pricingRule] : []
+			recalculateItem(item)
+		}
+		rebuildIncrementalCache()
+	}
+
+	function cartItemsForCoupon() {
+		return invoiceItems.value.map((i) => {
+			const original = i._couponOriginal
+			return {
+				item_code: i.item_code,
+				quantity: i.quantity,
+				rate: i.rate,
+				price_list_rate: i.price_list_rate,
+				discount_amount: original ? original.discount_amount : i.discount_amount,
+				is_free_item: i.is_free_item,
+			}
+		})
+	}
+
+	/** Re-check an applied ERPNext coupon after the cart changes. */
+	async function revalidateItemCoupon() {
+		const coupon = appliedCoupon.value
+		if (!coupon || coupon.mode !== "item" || _couponRevalidating) return
+		const key = buildCouponCartKey()
+		if (key === _couponCartKey) return
+
+		_couponRevalidating = true
+		try {
+			const response = await call("pos_next.api.offers.validate_coupon", {
+				coupon_code: coupon.code,
+				customer: customer.value?.name || customer.value,
+				company: posProfile.value?.company || coupon.coupon?.company,
+				items: JSON.stringify(cartItemsForCoupon()),
+			})
+			const result = response?.message || response
+			// Cart may have been cleared / coupon removed meanwhile
+			if (appliedCoupon.value !== coupon) return
+
+			clearCouponItemDiscounts()
+			if (!result?.valid) {
+				removeDiscount()
+				appliedCoupon.value = null
+				_couponCartKey = ""
+				if (invoiceItems.value.length) {
+					showWarning(__("Coupon {0} removed: {1}", [coupon.code, result?.message || ""]))
+				}
+				return
+			}
+			const updated = result.coupon
+			applyCouponItemDiscounts(updated.item_discounts, updated.pricing_rule)
+			coupon.amount = updated.calculated_discount
+			coupon.item_discounts = updated.item_discounts
+			coupon.coupon = updated
+			_couponCartKey = buildCouponCartKey()
+		} catch (error) {
+			console.error("Error re-validating coupon:", error)
+		} finally {
+			_couponRevalidating = false
+		}
 	}
 
 	function buildInvoiceDataForOffers(currentProfile) {
@@ -982,6 +1095,11 @@ export const usePOSCartStore = defineStore("posCart", () => {
 
 				// Validate and auto-remove invalid offers
 				await reapplyOffer(currentProfile)
+			}
+
+			// Keep an applied ERPNext coupon in sync with the cart
+			if (appliedCoupon.value?.mode === "item") {
+				await revalidateItemCoupon()
 			}
 		},
 		{ immediate: true, flush: "post" },
