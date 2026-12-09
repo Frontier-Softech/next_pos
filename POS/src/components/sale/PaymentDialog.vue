@@ -410,7 +410,8 @@
 											:disabled="!row.mode"
 											class="w-full px-2 py-2 text-xs border border-gray-200 rounded focus:outline-none focus:ring-1 focus:ring-purple-500 focus:border-transparent bg-white disabled:bg-gray-100 disabled:cursor-not-allowed"
 											@focus="showLenderDropdown(index)"
-											@input="searchFinanceLender(index)"
+											@input="onLenderInput(index)"
+											@blur="resolveTypedLender(index)"
 											@keydown="handleLenderKeydown(index, $event)"
 										/>
 										<div v-if="row.finance_lender && !row.showDropdown" class="absolute inset-0 flex items-center">
@@ -510,7 +511,8 @@
 										:disabled="!row.mode"
 										class="w-full px-2 py-1.5 text-xs border border-gray-200 rounded focus:outline-none focus:ring-1 focus:ring-purple-500 focus:border-transparent bg-white disabled:bg-gray-100 disabled:cursor-not-allowed"
 										@focus="showLenderDropdown(index)"
-										@input="searchFinanceLender(index)"
+										@input="onLenderInput(index)"
+											@blur="resolveTypedLender(index)"
 										@keydown="handleLenderKeydown(index, $event)"
 									/>
 									<!-- Selected Lender Display Chip -->
@@ -593,6 +595,9 @@
 									</svg>
 								</button>
 							</div>
+							<p v-if="isLenderMissing(row)" class="mt-1 text-[11px] font-medium text-red-600">
+								{{ __('Select a payment head from the list. This amount will not be saved until one is selected.') }}
+							</p>
 						</div>
 
 						<!-- Empty State -->
@@ -1331,10 +1336,26 @@ const totalPaid = computed(() => {
 	return round2(advancesTotal.value + financeLenderTotal.value)
 })
 
+// A row is submitted only when it has an amount, a mode and a lender picked
+// from the list. Rows with an amount but no picked lender used to be counted
+// in the total yet dropped on submit, leaving the invoice partly paid.
+function isLenderRowValid(row) {
+	return (row.amount || 0) > 0 && !!row.mode && !!row.finance_lender
+}
+
+function isLenderMissing(row) {
+	return (row.amount || 0) > 0 && !row.finance_lender
+}
+
+const hasRowsMissingLender = computed(() =>
+	financeLenderPayments.value.some(isLenderMissing)
+)
+
 // Finance Lender Total
 const financeLenderTotal = computed(() => {
+	// Only rows with a selected lender are submitted, so only they count as paid
 	const sum = financeLenderPayments.value.reduce(
-		(sum, row) => sum + (row.amount || 0),
+		(sum, row) => sum + (isLenderRowValid(row) ? (row.amount || 0) : 0),
 		0,
 	)
 	return round2(sum)
@@ -1374,6 +1395,11 @@ const canComplete = computed(() => {
 
 	// Sales person is mandatory when the feature is enabled
 	if (settingsStore.enableSalesPersons && selectedSalesPersons.value.length === 0) {
+		return false
+	}
+
+	// Never complete while a payment row's lender is not picked: it would be dropped
+	if (hasRowsMissingLender.value) {
 		return false
 	}
 
@@ -1785,6 +1811,39 @@ function selectFinanceLender(index, option) {
 	row.finance_lender_search = option.name
 	row.showDropdown = false
 	row.lenderOptions = []
+}
+
+function onLenderInput(index) {
+	const row = financeLenderPayments.value[index]
+	// Typed text no longer matches the picked lender: clear it so the row is
+	// not shown as selected with a different name
+	if (row.finance_lender && row.finance_lender_search !== row.finance_lender) {
+		row.finance_lender = ''
+	}
+	searchFinanceLender(index)
+}
+
+function resolveTypedLender(index) {
+	// Delay so a click on a dropdown option is handled first
+	setTimeout(() => {
+		const row = financeLenderPayments.value[index]
+		if (!row || row.finance_lender) return
+		const typed = (row.finance_lender_search || '').trim().toLowerCase()
+		if (!typed) return
+		const candidates = [
+			...(row.lenderOptions || []),
+			...(row.mode === 'Customer'
+				? (cartStore.financeLenderOptions || []).map(c => ({ name: c.name, label: c.customer_name || '' }))
+				: []),
+		]
+		const exact = candidates.filter(o =>
+			(o.name || '').toLowerCase() === typed || (o.label || '').toLowerCase() === typed
+		)
+		const unique = [...new Set(exact.map(o => o.name))]
+		if (unique.length === 1) {
+			selectFinanceLender(index, { name: unique[0] })
+		}
+	}, 200)
 }
 
 function clearFinanceLender(index) {

@@ -2,6 +2,15 @@
 	<Dialog v-model="show" :options="{ title: isEditMode ? __('Edit Customer') : __('New Customer'), size: 'lg' }">
 		<template #body-content>
 			<div class="flex flex-col gap-4 max-h-[70vh] overflow-y-auto px-1">
+				<!-- Missing mandatory details (opened automatically on customer selection) -->
+				<div v-if="isCompleteMode" class="bg-amber-50 border border-amber-300 rounded-lg p-3 text-start">
+					<p class="text-sm font-semibold text-amber-900">
+						{{ __('Please complete this customer\'s details') }}
+					</p>
+					<p class="text-xs text-amber-800 mt-0.5">
+						{{ __('Missing: {0}', [missingFields.join(', ')]) }}
+					</p>
+				</div>
 				<!-- Mode Toggle: Non-GST / GST -->
 				<div class="flex gap-2 p-1 bg-gray-100 rounded-lg">
 					<button
@@ -509,6 +518,9 @@ const props = defineProps({
 	posProfile: String,
 	initialName: String,
 	editCustomer: { type: Object, default: null },
+	// Labels of mandatory details this customer is missing (e.g. "Email ID").
+	// When set, the edit form requires Email ID, Profession and Address Line 1.
+	missingFields: { type: Array, default: () => [] },
 })
 
 const emit = defineEmits(["update:modelValue", "customer-created", "customer-updated"])
@@ -611,6 +623,8 @@ const show = computed({
 })
 
 const isEditMode = computed(() => !!props.editCustomer)
+const isCompleteMode = computed(() => isEditMode.value && (props.missingFields || []).length > 0)
+const isValidEmail = (email) => !!email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
 
 const currentCountryCode = computed(() => {
 	const country = countriesStore.countries.find((c) => c.isd === selectedCountryCode.value)
@@ -650,9 +664,15 @@ const canSubmit = computed(() => {
 	// In edit mode, just need minimal data
 	if (isEditMode.value) {
 		if (formMode.value === "non-gst") {
-			return /^\d{10}$/.test(nonGstData.value.phone_number)
+			const ok = /^\d{10}$/.test(nonGstData.value.phone_number)
+			if (!isCompleteMode.value) return ok
+			return !!(ok && isValidEmail(nonGstData.value.email_id) &&
+				nonGstData.value.custom_profession && (nonGstData.value.address_line1 || "").trim())
 		} else {
-			return !!(gstData.value.party_name && gstData.value.gstin && gstData.value.gstin.length === 15)
+			const ok = !!(gstData.value.party_name && gstData.value.gstin && gstData.value.gstin.length === 15)
+			if (!isCompleteMode.value) return ok
+			return !!(ok && isValidEmail(gstData.value.email_id) && gstData.value.custom_profession &&
+				(gstData.value.address_line1 || "").trim() && gstData.value.city && gstData.value.state)
 		}
 	}
 
@@ -1098,9 +1118,25 @@ const updateCustomer = async () => {
 						name: addresses[0].name,
 						fieldname: addressData,
 					})
+				} else {
+					await call("frappe.client.insert", {
+						doc: {
+							doctype: "Address",
+							address_title: gstData.value.party_name || customerName,
+							address_type: "Billing",
+							is_primary_address: 1,
+							gstin: gstData.value.gstin || "",
+							...addressData,
+							links: [{ link_doctype: "Customer", link_name: customerName }],
+						},
+					})
 				}
 			} catch (addrError) {
 				log.warn("Could not update customer address", addrError)
+				if (isCompleteMode.value) {
+					showError(addrError?.message || __("Could not save the customer address"))
+					return
+				}
 			}
 		}
 

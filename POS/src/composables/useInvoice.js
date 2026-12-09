@@ -2,6 +2,7 @@ import { createResource } from "frappe-ui"
 import { computed, ref, toRaw } from "vue"
 import { isOffline } from "@/utils/offline"
 import { useSerialNumberStore } from "@/stores/serialNumber"
+import { getItemPricingRules } from "@/utils/pricingRules"
 
 export function useInvoice() {
 	// Serial Number Store for returning serials when items are removed
@@ -180,7 +181,7 @@ export function useInvoice() {
 		const isInsuranceSerialItem = item.custom_insurance_sr_no || item.requires_insurance_sr_no
 		const isPreorderItem = item.custom_pre_order_id || item.custom_preorder_code
 
-		const existingItem = (isInsuranceSerialItem || isPreorderItem) ? null : invoiceItems.value.find(
+		const existingItem = (isInsuranceSerialItem || isPreorderItem || item.force_new_cart_line) ? null : invoiceItems.value.find(
 			(i) => i.item_code === item.item_code && i.uom === itemUom,
 		)
 
@@ -278,9 +279,11 @@ export function useInvoice() {
 	 *                            If provided, only removes the item with matching item_code AND uom.
 	 *                            If null, removes the first item matching item_code.
 	 */
-	function removeItem(itemCode, uom = null) {
+	function removeItem(itemCode, uom = null, rowId = null) {
 		let itemToRemove
-		if (uom) {
+		if (rowId) {
+			itemToRemove = invoiceItems.value.find((i) => i._rowId === rowId)
+		} else if (uom) {
 			itemToRemove = invoiceItems.value.find(
 				(i) => i.item_code === itemCode && i.uom === uom,
 			)
@@ -302,7 +305,9 @@ export function useInvoice() {
 			}
 		}
 
-		if (uom) {
+		if (rowId) {
+			invoiceItems.value = invoiceItems.value.filter((i) => i._rowId !== rowId)
+		} else if (uom) {
 			invoiceItems.value = invoiceItems.value.filter(
 				(i) => !(i.item_code === itemCode && i.uom === uom),
 			)
@@ -321,9 +326,11 @@ export function useInvoice() {
 	 *                            If provided, only updates the item with matching item_code AND uom.
 	 *                            If null, updates the first item matching item_code.
 	 */
-	function updateItemQuantity(itemCode, quantity, uom = null) {
+	function updateItemQuantity(itemCode, quantity, uom = null, rowId = null) {
 		let item
-		if (uom) {
+		if (rowId) {
+			item = invoiceItems.value.find((i) => i._rowId === rowId)
+		} else if (uom) {
 			item = invoiceItems.value.find(
 				(i) => i.item_code === itemCode && i.uom === uom,
 			)
@@ -708,6 +715,7 @@ export function useInvoice() {
 				item_code: item.item_code,
 				item_name: item.item_name,
 				qty: item.quantity,
+				is_free_item: item.is_free_item ? 1 : 0,
 				// IMPORTANT: Rate calculation depends on tax mode and discounts
 				// Tax-inclusive mode: Send gross amount (price after discount, before tax extraction)
 				//   - With discount: price_list_rate - discount_amount
@@ -728,6 +736,11 @@ export function useInvoice() {
 				posa_offers: item.posa_offers || null,
 				custom_pos_offer_type: item.custom_pos_offer_type || null,
 				posa_offer_applied: item.posa_offer_applied ? 1 : 0,
+				pos_applied_pricing_rules: getItemPricingRules(item),
+				custom_apply_pricing_rule: (
+					item.posa_offer_applied || item.pricing_rules?.length > 0 ||
+					item.promotion_qty > 0 || item.free_qty > 0
+				) ? 1 : 0,
 				custom_insurance_sr_no: item.custom_insurance_sr_no || null,
 				custom_insurance_supplier: item.custom_insurance_supplier || null,
 				custom_insurance_supplier_address: item.custom_insurance_supplier_address || null,
@@ -775,6 +788,7 @@ export function useInvoice() {
 				item_code: item.item_code,
 				item_name: item.item_name,
 				qty: item.quantity,
+				is_free_item: item.is_free_item ? 1 : 0,
 				// Tax-inclusive: send gross amount (ERPNext extracts net via included_in_print_rate)
 				// Tax-exclusive: send net amount (after discount, before tax)
 				rate: taxInclusive.value
@@ -791,6 +805,11 @@ export function useInvoice() {
 				posa_offers: item.posa_offers || null,
 				custom_pos_offer_type: item.custom_pos_offer_type || null,
 				posa_offer_applied: item.posa_offer_applied ? 1 : 0,
+				pos_applied_pricing_rules: getItemPricingRules(item),
+				custom_apply_pricing_rule: (
+					item.posa_offer_applied || item.pricing_rules?.length > 0 ||
+					item.promotion_qty > 0 || item.free_qty > 0
+				) ? 1 : 0,
 				custom_insurance_sr_no: item.custom_insurance_sr_no || null,
 				custom_insurance_supplier: item.custom_insurance_supplier || null,
 				custom_insurance_supplier_address: item.custom_insurance_supplier_address || null,

@@ -208,6 +208,22 @@ def update_customer(customer_name, updates):
             else:
                 contact.append("email_ids", {"email_id": new_email, "is_primary": 1})
             contact.save()
+        else:
+            # No contact yet: create one so the email is actually stored
+            contact = frappe.get_doc({
+                "doctype": "Contact",
+                "first_name": customer.customer_name,
+                "email_ids": [{"email_id": new_email, "is_primary": 1}],
+                "links": [{"link_doctype": "Customer", "link_name": customer_name}],
+            })
+            if customer.mobile_no:
+                contact.append("phone_nos", {"phone": customer.mobile_no, "is_primary_mobile_no": 1})
+            contact.insert()
+            if not customer.customer_primary_contact:
+                customer.db_set("customer_primary_contact", contact.name)
+
+        # Customer.email_id mirrors the primary contact's email
+        customer.db_set("email_id", new_email)
 
     # Return fresh customer data with email_id
     result = frappe.get_value(
@@ -380,3 +396,69 @@ def check_duplicate_phone_number_for_pos(phone_number):
         }
 
     return {"exists": False}
+
+
+def _customer_email(customer_name, email_id=None):
+    if email_id:
+        return email_id
+    rows = frappe.get_all(
+        "Contact",
+        filters=[
+            ["Dynamic Link", "link_doctype", "=", "Customer"],
+            ["Dynamic Link", "link_name", "=", customer_name],
+        ],
+        fields=["email_id"],
+    )
+    return next((r.email_id for r in rows if r.email_id), None)
+
+
+def _customer_has_address(customer_name):
+    rows = frappe.get_all(
+        "Address",
+        filters=[
+            ["Dynamic Link", "link_doctype", "=", "Customer"],
+            ["Dynamic Link", "link_name", "=", customer_name],
+            ["disabled", "=", 0],
+        ],
+        fields=["address_line1"],
+    )
+    return any((r.address_line1 or "").strip() for r in rows)
+
+
+@frappe.whitelist()
+def get_customer_missing_details(customer):
+    """Return which mandatory POS customer details are missing.
+
+    Mandatory in POS: Email ID, Profession and Address Line 1.
+    Non-GST customers keep their address in custom_address_for_print /
+    customer_details; GST customers need an Address record.
+
+    Returns: {"missing": [labels], "customer": {fresh customer fields}}
+    """
+    if not customer or not frappe.db.exists("Customer", customer):
+        return {"missing": [], "customer": None}
+
+    fields = ["name", "customer_name", "mobile_no", "email_id", "custom_party_name_for_print",
+              "customer_group", "custom_profession", "gstin", "gst_category", "customer_type",
+              "customer_details", "custom_address_for_print"]
+    fields = [f for f in fields if f in ("name",) or frappe.get_meta("Customer").has_field(f)]
+    doc = frappe.db.get_value("Customer", customer, fields, as_dict=True)
+
+    missing = []
+    email = _customer_email(customer, doc.get("email_id"))
+    if not (email or "").strip():
+        missing.append(_("Email ID"))
+    if frappe.get_meta("Customer").has_field("custom_profession") and not doc.get("custom_profession"):
+        missing.append(_("Profession"))
+
+    if doc.get("gstin"):
+        has_address = _customer_has_address(customer)
+    else:
+        has_address = bool((doc.get("custom_address_for_print") or doc.get("customer_details") or "").strip()) \
+            or _customer_has_address(customer)
+    if not has_address:
+        missing.append(_("Address Line 1"))
+
+    if email and not doc.get("email_id"):
+        doc["email_id"] = email
+    return {"missing": missing, "customer": doc}

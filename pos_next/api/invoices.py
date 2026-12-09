@@ -27,6 +27,71 @@ except Exception:  # pragma: no cover - ERPNext not installed in some environmen
 # ==========================================
 
 
+def populate_pos_pricing_rule_details(invoice_doc):
+    """Record cart-applied Pricing Rules without recalculating POS prices."""
+    item_rules = []
+    applied_item_rules = invoice_doc.flags.pos_applied_item_rules or []
+    for index, item in enumerate(invoice_doc.get("items", [])):
+        rules = applied_item_rules[index] if index < len(applied_item_rules) else []
+        if isinstance(rules, str):
+            rules = json.loads(rules) if rules.startswith("[") else [rules]
+        item_rules.append((item, list(dict.fromkeys(rules))))
+
+    rule_names = list({rule for _, rules in item_rules for rule in rules})
+    valid_rules = {
+        row.name: row for row in frappe.get_all(
+            "Pricing Rule",
+            filters={"name": ["in", rule_names]},
+            fields=["name", "price_or_product_discount", "free_item", "same_item"],
+        )
+    } if rule_names else {}
+    desired = []
+    for item, rules in item_rules:
+        # POS Offers also use cart pricing_rules, but are not Pricing Rule links.
+        rules = [rule for rule in rules if rule in valid_rules]
+        for rule in rules:
+            details = valid_rules[rule]
+            # ERPNext reports all earned product rules on the trigger item,
+            # even when their products are absent. Record only the product
+            # row that actually received the promotion in the POS cart.
+            if details.price_or_product_discount == "Product":
+                if not item.get("is_free_item"):
+                    continue
+                if not details.same_item and details.free_item != item.item_code:
+                    continue
+            desired.append({
+                "pricing_rule": rule,
+                "item_code": item.item_code,
+                "child_docname": item.name,
+                "rule_applied": 1,
+            })
+
+    # This runs on every validate (insert, then again on submit), after ERPNext
+    # has emptied the table in set_missing_item_details. Appending fresh rows
+    # gives them new names, so the activity log shows "removed 1 row / added
+    # 1 row" for the same rule. Reuse the saved rows' names instead, so an
+    # unchanged rule stays the same row.
+    def _key(row):
+        return (row.get("pricing_rule"), row.get("item_code"), row.get("child_docname"))
+
+    current = invoice_doc.get("pricing_rules", [])
+    if [_key(row) for row in current] == [_key(row) for row in desired]:
+        return
+
+    saved_rows = {}
+    if not invoice_doc.is_new():
+        before = invoice_doc.get_doc_before_save()
+        for row in (before.get("pricing_rules", []) if before else []):
+            saved_rows.setdefault(_key(row), row)
+
+    invoice_doc.set("pricing_rules", [])
+    for row in desired:
+        saved = saved_rows.pop(_key(row), None)
+        if saved:
+            row = dict(row, name=saved.name, creation=saved.creation, owner=saved.owner)
+        invoice_doc.append("pricing_rules", row)
+
+
 def get_payment_account(mode_of_payment, company):
     """
     Get account for mode of payment.
@@ -486,7 +551,19 @@ def update_invoice(data):
         remarks_from_frontend = data.get("remarks") or invoice_doc.get("remarks")
 
         # Populate missing fields (company, currency, accounts, etc.)
-        invoice_doc.set_missing_values()
+        original_set_pos_fields = invoice_doc.set_pos_fields
+
+        def set_pos_fields_preserving_manual_pricing(for_validate=False):
+            pos = original_set_pos_fields(for_validate)
+            invoice_doc.ignore_pricing_rule = 1
+            invoice_doc.flags.ignore_pricing_rule = True
+            return pos
+
+        invoice_doc.set_pos_fields = set_pos_fields_preserving_manual_pricing
+        try:
+            invoice_doc.set_missing_values()
+        finally:
+            invoice_doc.set_pos_fields = original_set_pos_fields
 
         # If set_pos_fields() cleared taxes_and_charges but we had one from frontend, restore it
         if not invoice_doc.taxes_and_charges and taxes_and_charges_from_frontend:
@@ -604,8 +681,11 @@ def update_invoice(data):
                 if not coupon_result.get("valid"):
                     frappe.throw(_(coupon_result.get("msg", "Invalid coupon code")))
 
-                # Store coupon code on invoice for tracking
-                invoice_doc.coupon_code = coupon_code
+                # Sales Invoice.coupon_code links to ERPNext "Coupon Code";
+                # only set it when such a record exists (POS-only coupons would
+                # fail link validation). ERPNext then tracks usage itself.
+                from pos_next.api.erpnext_coupons import resolve_invoice_coupon_link
+                invoice_doc.coupon_code = resolve_invoice_coupon_link(coupon_code)
 
         # Handle custom_finance_lender_payments if provided
         finance_lender_payments = data.get("custom_finance_lender_payments")
@@ -747,7 +827,15 @@ def submit_invoice(data, invoice=None):
         # The naming-series counter is NOT touched until insert().
         invoice_data = {k: v for k, v in data.items() if k != "name"}
         invoice_data["doctype"] = doctype
+        # Keep cart rule names out of ERPNext's pricing engine: with
+        # ignore_pricing_rule=1 it removes item discounts when rules are present.
+        applied_item_rules = []
+        invoice_data["items"] = [dict(item) for item in invoice_data.get("items", [])]
+        for item in invoice_data["items"]:
+            legacy_rules = item.pop("pricing_rules", None)
+            applied_item_rules.append(item.pop("pos_applied_pricing_rules", None) or legacy_rules or [])
         invoice_doc = frappe.get_doc(invoice_data)
+        invoice_doc.flags.pos_applied_item_rules = applied_item_rules
 
         # ── POS Profile: company, currency, branch ─────────────────────────
         pos_profile_doc = None
@@ -891,7 +979,19 @@ def submit_invoice(data, invoice=None):
             if flt(p.amount)
         ]
 
-        invoice_doc.set_missing_values()
+        original_set_pos_fields = invoice_doc.set_pos_fields
+
+        def set_pos_fields_preserving_manual_pricing(for_validate=False):
+            pos = original_set_pos_fields(for_validate)
+            invoice_doc.ignore_pricing_rule = 1
+            invoice_doc.flags.ignore_pricing_rule = True
+            return pos
+
+        invoice_doc.set_pos_fields = set_pos_fields_preserving_manual_pricing
+        try:
+            invoice_doc.set_missing_values()
+        finally:
+            invoice_doc.set_pos_fields = original_set_pos_fields
 
         # Restore original payments if set_missing_values wiped them
         if original_payments:
@@ -978,7 +1078,8 @@ def submit_invoice(data, invoice=None):
             )
             if not coupon_result.get("valid"):
                 frappe.throw(_(coupon_result.get("msg", "Invalid coupon code")))
-            invoice_doc.coupon_code = coupon_code
+            from pos_next.api.erpnext_coupons import resolve_invoice_coupon_link
+            invoice_doc.coupon_code = resolve_invoice_coupon_link(coupon_code)
 
         # ── Finance lender payments ─────────────────────────────────────────
         if finance_lender_data:
@@ -1048,6 +1149,7 @@ def submit_invoice(data, invoice=None):
             invoice_doc.name = reclaim_name
         invoice_doc.flags.ignore_permissions = True
         frappe.flags.ignore_account_permission = True
+        invoice_doc.flags.populate_pos_pricing_rules = True
         invoice_doc.insert()
 
         frappe.logger().info(f"[POS Submit] Inserted: {invoice_doc.name}")
@@ -1749,6 +1851,28 @@ def apply_offers(invoice_data, selected_offers=None):
         else:
             pricing_rule_names = selected_offer_names
 
+        if pricing_rule_names:
+            selected_rule_records = frappe.get_all(
+                "Pricing Rule",
+                filters={"name": ["in", list(pricing_rule_names)]},
+                fields=["name", "promotional_scheme", "promotional_scheme_id"],
+            )
+            active_slab_ids = {
+                row.name
+                for doctype in (
+                    "Promotional Scheme Price Discount",
+                    "Promotional Scheme Product Discount",
+                )
+                for row in frappe.get_all(doctype, filters={"disable": 0}, fields=["name"])
+            }
+            pricing_rule_names = {
+                row.name
+                for row in selected_rule_records
+                if not row.promotional_scheme
+                or row.promotional_scheme_id in active_slab_ids
+            }
+            selected_offer_names = pos_offer_names | pricing_rule_names
+
         prepared_items_for_pos_offers = [frappe._dict(row) for row in items]
         applied_pos_offer_rules = set()
 
@@ -1939,12 +2063,19 @@ def apply_offers(invoice_data, selected_offers=None):
                 "customer": customer,
                 "customer_group": customer_group,
                 "territory": territory,
+                "pricing_rule_names": sorted(pricing_rule_names),
                 "items": pricing_items,
             }
         )
 
         # Call ERPNext pricing engine - it handles all conflicts based on priority
-        pricing_results = erpnext_apply_pricing_rule(pricing_args) or []
+        pricing_doc = frappe.get_doc(dict(pricing_args))
+        category_args = frappe._dict(dict(pricing_args))
+        pricing_results = erpnext_apply_pricing_rule(pricing_args, doc=pricing_doc) or []
+        from pos_next.api.category_pricing import apply_category_pricing
+        pricing_results = apply_category_pricing(
+            category_args, pricing_doc, pricing_results or [None] * len(pricing_doc.items)
+        )
 
         if not pricing_results:
             return {"items": items}
@@ -1981,7 +2112,9 @@ def apply_offers(invoice_data, selected_offers=None):
                 ],
             )
             for record in rule_records:
-                if record.promotional_scheme and not record.coupon_code_based:
+                # Both promotional-scheme rules and standalone Pricing Rules can be selected.
+                # Coupon-based rules belong to the separate coupon flow.
+                if not record.coupon_code_based:
                     rule_map[record.name] = record
 
         if selected_offer_names:

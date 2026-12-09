@@ -60,8 +60,23 @@ class POSCoupon(Document):
 def check_coupon_code(coupon_code, customer=None, company=None):
     """Validate and return coupon details"""
     res = {"coupon": None}
+    coupon_code = (coupon_code or "").strip()
 
     if not frappe.db.exists("POS Coupon", {"coupon_code": coupon_code.upper()}):
+        # Fall back to ERPNext's standard Coupon Code doctype
+        from pos_next.api.erpnext_coupons import find_erpnext_coupon, validate_erpnext_coupon
+
+        erp_coupon = find_erpnext_coupon(coupon_code)
+        if erp_coupon:
+            error, _rule = validate_erpnext_coupon(erp_coupon, customer=customer, company=company)
+            if error:
+                res["msg"] = error
+                return res
+            res["coupon"] = erp_coupon
+            res["valid"] = True
+            res["source"] = "ERPNext"
+            return res
+
         res["msg"] = _("Sorry, this coupon code does not exist")
         return res
 
@@ -159,6 +174,15 @@ def apply_coupon_discount(coupon, cart_total, net_total=None):
 
 def increment_coupon_usage(coupon_code):
     """Increment the usage counter for a coupon"""
+    # ERPNext Coupon Codes (and POS Coupons linked to one) track their own
+    # usage on invoice submit/cancel via the invoice's coupon_code link
+    if not coupon_code:
+        return
+    linked = frappe.db.get_value(
+        "POS Coupon", {"coupon_code": coupon_code.strip().upper()}, ["name", "erpnext_coupon_code"], as_dict=True
+    )
+    if not linked or (linked.erpnext_coupon_code and frappe.db.exists("Coupon Code", linked.erpnext_coupon_code)):
+        return
     try:
         coupon = frappe.get_doc("POS Coupon", {"coupon_code": coupon_code.upper()})
         coupon.used = (coupon.used or 0) + 1
@@ -173,6 +197,15 @@ def increment_coupon_usage(coupon_code):
 
 def decrement_coupon_usage(coupon_code):
     """Decrement the usage counter for a coupon (for cancelled invoices)"""
+    # ERPNext Coupon Codes (and POS Coupons linked to one) track their own
+    # usage on invoice submit/cancel via the invoice's coupon_code link
+    if not coupon_code:
+        return
+    linked = frappe.db.get_value(
+        "POS Coupon", {"coupon_code": coupon_code.strip().upper()}, ["name", "erpnext_coupon_code"], as_dict=True
+    )
+    if not linked or (linked.erpnext_coupon_code and frappe.db.exists("Coupon Code", linked.erpnext_coupon_code)):
+        return
     try:
         coupon = frappe.get_doc("POS Coupon", {"coupon_code": coupon_code.upper()})
         if coupon.used and coupon.used > 0:
